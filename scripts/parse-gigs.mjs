@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { stdin } from "node:process";
 import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
@@ -70,6 +70,132 @@ export const parseGigs = (text) => {
   return gigs.sort((a, b) => a.date.localeCompare(b.date));
 };
 
+export const berlinToday = (now = new Date()) =>
+  new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Europe/Berlin",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(now);
+
+export const upcomingGigs = (gigs, today) =>
+  gigs
+    .filter((gig) => gig.date >= today)
+    .sort((a, b) => a.date.localeCompare(b.date));
+
+const escapeHtml = (value) =>
+  String(value)
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+
+const displayDate = (isoDate) => {
+  const [year, month, day] = isoDate.split("-");
+  return `${day}.${month}.${year}`;
+};
+
+const renderGigList = (gigs) => {
+  if (gigs.length === 0) {
+    return `<p class="gigs__empty">Keine kommenden Termine hier. Aktuelles auf <a href="https://instagram.com/fatigue.future/" rel="noopener noreferrer">Instagram</a>.</p>`;
+  }
+
+  const items = gigs
+    .map((gig) => {
+      const label = gig.url
+        ? `<a href="${escapeHtml(gig.url)}" rel="noopener noreferrer">${escapeHtml(gig.label)}</a>`
+        : escapeHtml(gig.label);
+      return `            <li class="gigs__item"><time datetime="${gig.date}">${displayDate(gig.date)}</time> <span class="gigs__label">${label}</span></li>`;
+    })
+    .join("\n");
+
+  return `<ol class="gigs__list">\n${items}\n          </ol>`;
+};
+
+const renderEventsScript = (gigs) => {
+  if (gigs.length === 0) {
+    return "";
+  }
+
+  const graph = gigs.map((gig) => {
+    const event = {
+      "@type": "MusicEvent",
+      name: gig.label,
+      startDate: gig.date,
+      location: {
+        "@type": "Place",
+        name: gig.label,
+      },
+      performer: {
+        "@type": "MusicGroup",
+        name: "Fatigue Future",
+        url: "https://fatiguefuture.github.io/",
+      },
+    };
+    if (gig.url) {
+      event.url = gig.url;
+    }
+    return event;
+  });
+
+  const json = JSON.stringify(
+    {
+      "@context": "https://schema.org",
+      "@graph": graph,
+    },
+    null,
+    2
+  ).replaceAll("<", "\\u003c");
+
+  return `    <script type="application/ld+json">\n${json}\n    </script>\n`;
+};
+
+export const applySiteGigs = ({ html, sitemap, gigs, today }) => {
+  const upcoming = upcomingGigs(gigs, today);
+  const nextHtml = html
+    .replace(
+      /<!-- gigs:start -->[\s\S]*?<!-- gigs:end -->/,
+      `<!-- gigs:start -->\n          ${renderGigList(upcoming)}\n          <!-- gigs:end -->`
+    )
+    .replace(
+      /<!-- events:start -->[\s\S]*?<!-- events:end -->/,
+      `<!-- events:start -->\n${renderEventsScript(upcoming)}    <!-- events:end -->`
+    );
+
+  const changedHtml = nextHtml !== html;
+  const nextSitemap = changedHtml
+    ? sitemap.replace(
+        /(<loc>https:\/\/fatiguefuture\.github\.io\/<\/loc>\n)(?:\s*<lastmod>[^<]*<\/lastmod>\n)?/,
+        `$1    <lastmod>${today}</lastmod>\n`
+      )
+    : sitemap;
+
+  return {
+    html: nextHtml,
+    sitemap: nextSitemap,
+    changed: changedHtml || nextSitemap !== sitemap,
+  };
+};
+
+const applyFiles = () => {
+  const htmlPath = resolve("index.html");
+  const sitemapPath = resolve("sitemap.xml");
+  const payload = JSON.parse(readFileSync(resolve("gigs.json"), "utf8"));
+  const result = applySiteGigs({
+    html: readFileSync(htmlPath, "utf8"),
+    sitemap: readFileSync(sitemapPath, "utf8"),
+    gigs: Array.isArray(payload.gigs) ? payload.gigs : [],
+    today: berlinToday(),
+  });
+
+  if (!result.changed) {
+    return;
+  }
+
+  writeFileSync(htmlPath, result.html);
+  writeFileSync(sitemapPath, result.sitemap);
+};
+
 const readStdin = async () => {
   const chunks = [];
   for await (const chunk of stdin) {
@@ -79,6 +205,11 @@ const readStdin = async () => {
 };
 
 const main = async () => {
+  if (process.argv.includes("--apply")) {
+    applyFiles();
+    return;
+  }
+
   const inputPath = process.argv[2];
   const text = inputPath
     ? readFileSync(inputPath, "utf8")
